@@ -20,11 +20,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import javax.xml.namespace.QName;
 import javax.xml.stream.events.XMLEvent;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -33,6 +37,7 @@ import reactor.test.StepVerifier;
 import org.springframework.core.ResolvableType;
 import org.springframework.core.codec.DecodingException;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.testfixture.io.buffer.AbstractLeakCheckingTests;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.xml.jaxb.XmlRootElement;
@@ -144,6 +149,56 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 				})
 				.expectComplete()
 				.verify();
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("unterminatedTokens")
+	void unterminatedTokenInsideMatchedElementLimitExceeded(String name, String tokenStart) {
+		assertLimitExceeded("<pojo><foo>foo</foo>" + tokenStart);
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("unterminatedTokens")
+	void unterminatedTokenOutsideMatchedElementLimitExceeded(String name, String tokenStart) {
+		assertLimitExceeded("<?xml version=\"1.0\" encoding=\"UTF-8\"?><other>" + tokenStart);
+	}
+
+	static Stream<Arguments> unterminatedTokens() {
+		return Stream.of(
+				Arguments.of("attribute value", "<foo attr=\""),
+				Arguments.of("comment", "<!--"),
+				Arguments.of("CDATA section", "<![CDATA["),
+				Arguments.of("processing instruction", "<?target "));
+	}
+
+	private void assertLimitExceeded(String prefix) {
+		this.decoder.setMaxInMemorySize(1024);
+
+		Flux<DataBuffer> source = Flux.just(prefix)
+				.concatWith(Flux.range(0, 3).map(i -> repeat("x", 512)))
+				.map(this::toToDataBuffer);
+
+		Flux<?> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output)
+				.thenConsumeWhile(object -> true)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	void manySmallElementsInLargeBufferWithinLimit() {
+		this.decoder.setMaxInMemorySize(1024);
+		String xml = "<root>" + repeat("<pojo><foo>f</foo><bar>b</bar></pojo>", 100) + "</root>";
+		Flux<DataBuffer> source = Flux.just(xml).map(this::toToDataBuffer);
+
+		Flux<Object> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output).expectNextCount(100).expectComplete().verify();
+	}
+
+	private static String repeat(String value, int count) {
+		return String.join("", Collections.nCopies(count, value));
 	}
 
 	private static void assertStartElement(XMLEvent event, String expectedLocalName) {
@@ -273,6 +328,13 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 			buffer.write(bytes);
 			return Mono.just(buffer);
 		});
+	}
+
+	private DataBuffer toToDataBuffer(String value) {
+		byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+		DataBuffer buffer = this.bufferFactory.allocateBuffer(bytes.length);
+		buffer.write(bytes);
+		return buffer;
 	}
 
 

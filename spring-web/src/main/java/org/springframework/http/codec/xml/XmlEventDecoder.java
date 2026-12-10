@@ -187,6 +187,9 @@ public class XmlEventDecoder extends AbstractDecoder<XMLEvent> {
 				while (true) {
 					if (this.streamReader.next() == AsyncXMLStreamReader.EVENT_INCOMPLETE) {
 						// no more events with what currently has been fed to the reader
+						if (events.isEmpty() && this.maxInMemorySize > 0 && this.byteCount > this.maxInMemorySize) {
+							raiseLimitException();
+						}
 						break;
 					}
 					else {
